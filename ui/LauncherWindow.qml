@@ -97,7 +97,9 @@ PanelWindow {
     selectedBackground: Commons.Color.menu.selectedBackground,
     fontFamily: Style.font.menuFamily
   })
-  readonly property var borderSpec: Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
+  readonly property var borderSpec: typeof Border.hyprlandActiveSpec === "function"
+    ? Border.hyprlandActiveSpec(Commons.Color.accent, 2)
+    : Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
 
   // Omarchy's Glassy windows (`omarchy hyprland window transparency glassy`):
   // the card turns see-through and Hyprland blurs what is behind it, through

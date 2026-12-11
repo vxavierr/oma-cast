@@ -336,6 +336,18 @@ cache and state directories to the `omacast` names. In a development checkout, `
 the old plugin link and `~/.local/bin/oma-cast`, and `omacast setup hyprland` moves `oma-cast.lua` to
 `omacast.lua`, keeping your key. `omacast doctor` reports anything left over.
 
+### Local fork additions
+
+Search for `timer 5`, `timer 90s`, or `timer cancel` to control a countdown.
+The launcher follows the Hyprland corner radius and uses the theme's active window border when that token is available.
+
+For a side-by-side migration from the customized `typecraft.oma-cast` plugin, keep that plugin enabled and set
+`"legacyForkCommands": true` in the new omacast `config.json`. The new search exposes the older Quicklinks, Snippets,
+window switcher, audio and media commands. Those commands run in the older plugin, and Clipboard History uses its
+Omarchy history instead of starting a second clipboard watcher. Create the new XDG directories before loading the new
+plugin and copy the settings and ranking stores you want to carry over. The standard installer removes the legacy
+plugin link, so use a separate link and enable `typecraft.omacast` for this configuration.
+
 ## Roadmap
 
 omacast is early. Search, ranking and the Omarchy integration are done.

@@ -106,6 +106,7 @@ var configDefaults = {
   // The All / Applications / Commands filter button (Ctrl+P) beside the root
   // search; false hides it and leaves every result in one list. [D]
   rootFilter: true,
+  legacyForkCommands: false,
   // Clipboard History preferences named after Raycast's (ref 04 App. B) [O].
   // clipboardHistory false stops recording; the history stays. [D]
   clipboardHistory: true,

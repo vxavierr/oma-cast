@@ -17,6 +17,8 @@ import "core/ClipboardHistory.js" as ClipboardHistory
 import "core/Themes.js" as Themes
 import "core/Emoji.js" as Emoji
 import "core/ScriptCommands.js" as ScriptCommands
+import "core/Countdown.js" as Countdown
+import "core/ForkCommands.js" as ForkCommands
 import "services"
 
 Item {
@@ -34,11 +36,15 @@ Item {
 
   property var config: Schema.withConfigDefaults(null)
   property bool directoriesReady: false
+  property bool configLoaded: false
+  property var legacyQuicklinks: []
+  property var legacySnippets: []
+  readonly property string legacyDb: backend.config.legacyForkCommands ? Paths.legacyMoves(backend.paths)[1][0] + "/db" : ""
   readonly property bool ready: directoriesReady && settingsStore.loaded && frecencyStore.loaded && calculatorStore.loaded && emojiStore.loaded
 
   readonly property var registry: Rpc.createRegistry()
   readonly property double startedAt: Date.now()
-  readonly property var deps: ({ Ranker: Ranker, Frecency: Frecency, OmarchyMenu: OmarchyMenu })
+  readonly property var deps: ({ Ranker: Ranker, Frecency: Frecency, OmarchyMenu: OmarchyMenu, Countdown: Countdown, ForkCommands: ForkCommands })
 
   property var candidates: []
   property var candidatesById: ({})
@@ -121,6 +127,11 @@ Item {
     var superseded = ({})
     RootSearch.BUILTINS.forEach(function(d) { (d.supersedes || []).forEach(function(id) { superseded[id] = true }) })
     next = next.filter(function(c) { return !superseded[c.id] })
+    if (backend.config.legacyForkCommands) {
+      next = next.concat(ForkCommands.builtins.concat(backend.legacyQuicklinks, backend.legacySnippets).map(RootSearch.builtinCandidate))
+      var clipboardEntry = next.find(function(c) { return c.id === "builtin:clipboard-history" })
+      if (clipboardEntry) clipboardEntry.run = { legacyCommand: clipboardEntry.id }
+    }
     for (var s = 0; s < scriptSource.commands.length; s++) next.push(ScriptCommands.candidate(scriptSource.commands[s]))
     var byId = ({})
     for (var j = 0; j < next.length; j++) byId[next[j].id] = next[j]
@@ -139,12 +150,90 @@ Item {
     onTriggered: backend.rebuildCandidates()
   }
 
+  // ---------------------------------------------------------------- timer
+
+  // One countdown at a time, started by "timer 5" in the root search or by
+  // timer.start over IPC. It lives in the shell process (the plugin is kept
+  // loaded), so it keeps running while the launcher is hidden; when it ends
+  // it rings and posts a notification.
+  property int timerSeconds: 0
+  property double timerEndsAt: 0
+  property string timerName: ""
+
+  Timer {
+    id: countdownTimer
+    repeat: false
+    onTriggered: backend.finishTimer()
+  }
+
+  function startTimer(seconds, name) {
+    var s = Math.round(Number(seconds) || 0)
+    if (!(s > 0) || s > Countdown.MAX_SECONDS) throw new Error("The timer needs 1 second to 24 hours")
+    countdownTimer.stop()
+    backend.timerSeconds = s
+    backend.timerName = Countdown.cleanName(name)
+    backend.timerEndsAt = Date.now() + s * 1000
+    countdownTimer.interval = s * 1000
+    countdownTimer.start()
+    return { ok: true, seconds: s, name: backend.timerName, title: "Timer: " + (backend.timerName ? backend.timerName + " · " : "") + Countdown.label(s) }
+  }
+
+  // Adds time to the running timer; starts one when nothing is running.
+  function extendTimer(extra) {
+    var add = Math.round(Number(extra) || 0)
+    if (!(add > 0) || add > Countdown.MAX_SECONDS) return backend.timerStatus()
+    if (!countdownTimer.running) return backend.startTimer(add)
+    var remainingMs = Math.max(0, backend.timerEndsAt - Date.now())
+    if (remainingMs + add * 1000 > Countdown.MAX_SECONDS * 1000) return backend.timerStatus()
+    countdownTimer.stop()
+    backend.timerSeconds += add
+    backend.timerEndsAt += add * 1000
+    countdownTimer.interval = Math.max(1, remainingMs + add * 1000)
+    countdownTimer.start()
+    return backend.timerStatus()
+  }
+
+  function cancelTimer() {
+    var running = countdownTimer.running
+    countdownTimer.stop()
+    backend.timerEndsAt = 0
+    backend.timerName = ""
+    return { ok: running, title: running ? "Timer Cancelled" : "No Timer Running" }
+  }
+
+  function timerStatus() {
+    return {
+      running: countdownTimer.running,
+      seconds: backend.timerSeconds,
+      name: backend.timerName,
+      remaining: countdownTimer.running ? Math.max(0, Math.ceil((backend.timerEndsAt - Date.now()) / 1000)) : 0
+    }
+  }
+
+  function finishTimer() {
+    var s = backend.timerSeconds
+    var name = backend.timerName
+    backend.timerEndsAt = 0
+    backend.timerName = ""
+    Quickshell.execDetached(["omarchy-notification-send", "--app-name=omacast", "-g", "󰢌", "-u", "normal", "-t", "0", "Timer", Countdown.label(s) + " done"])
+    Quickshell.execDetached(["pw-play", "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"])
+    backend.emit("timer.finished", { seconds: s, name: name })
+  }
+
+  function handoffToLegacy(id) {
+    // Only commands selected in the launcher enter this path. No search text is sent.
+    Qt.callLater(function() { Util.execArgv(["omarchy-shell", "oma-cast", "run", id]) })
+    return { close: true }
+  }
+
   function searchContext() {
     return {
       commands: settingsStore.loaded ? settingsStore.doc.commands : ({}),
       frecency: frecencyStore.loaded ? frecencyStore.doc.items : ({}),
       nowMs: Date.now(),
-      sensitivity: settingsStore.loaded ? settingsStore.doc.general.rootSearchSensitivity : "medium"
+      sensitivity: settingsStore.loaded ? settingsStore.doc.general.rootSearchSensitivity : "medium",
+      timer: backend.timerStatus(),
+      legacyForkCommands: backend.config.legacyForkCommands
     }
   }
 
@@ -506,6 +595,10 @@ Item {
           if (!target) return { toast: { style: "failure", title: "Menu " + candidate.target + " not found" } }
           return backend.openMenu(target)
         case "builtin":
+          if (candidate.run.legacyCommand && backend.config.legacyForkCommands) {
+            backend.recordVisit(id, query)
+            return backend.handoffToLegacy(candidate.run.legacyCommand)
+          }
           if (candidate.run.url) {
             var values = (data && data.arguments) || {}
             var missing = RootSearch.missingArgument(candidate.arguments, values)
@@ -682,6 +775,11 @@ Item {
       },
       getActions: function(data) {
         var rowId = String(data && data.id || "")
+        if (rowId === "timer:running") return RootSearch.actionsFor(Countdown.candidate({ running: true }, backend.timerStatus()))
+        if (backend.config.legacyForkCommands && ForkCommands.volumeFromId(rowId) !== null)
+          return [{ id: "open", title: "Set Volume", shortcut: "↵", section: "primary" }]
+        var requestedTimer = Countdown.fromId(rowId)
+        if (requestedTimer) return RootSearch.actionsFor(Countdown.candidate(requestedTimer))
         if (rowId === RootSearch.CALCULATOR_ID) return RootSearch.actionsFor({ kind: "calculator" })
         if (rowId.indexOf("calculator-history:") === 0) return RootSearch.actionsFor({ kind: "calculator-history" })
         if (rowId.indexOf("theme:") === 0) {
@@ -732,6 +830,17 @@ Item {
         return RootSearch.aboutFor(candidate, nowMs)
       },
       performAction: function(data) {
+        var volume = backend.config.legacyForkCommands ? ForkCommands.volumeFromId(data && data.id) : null
+        if (volume !== null) return backend.handoffToLegacy("volume-set:" + volume)
+        var timer = Countdown.fromId(data && data.id)
+        if (timer) {
+          if (timer.cancel || timer.running) {
+            var result = data.action === "add-minute" && timer.running ? backend.extendTimer(60) : backend.cancelTimer()
+            return { toast: { style: "success", title: result.title || "Timer updated" } }
+          }
+          var started = backend.startTimer(timer.seconds, timer.name)
+          return { close: true, hud: started.title }
+        }
         if (data && String(data.id).indexOf("theme:") === 0) {
           var theme = backend.themeEntry(data.id)
           if (!theme) throw new Error("No such theme")
@@ -772,6 +881,12 @@ Item {
     })
 
     // Names from Raycast's calculator namespace (ref 02 §2).
+    Rpc.register(backend.registry, "timer", {
+      start: function(data) { return backend.startTimer(data && data.seconds, data && data.name) },
+      cancel: function() { return backend.cancelTimer() },
+      status: function() { return backend.timerStatus() }
+    })
+
     Rpc.register(backend.registry, "calculator", {
       calculate: function(data) { return backend.calculate(String(data && data.query || "")) },
       historyGetAll: function() { return calculatorStore.loaded ? calculatorStore.doc.history : [] },
@@ -853,6 +968,9 @@ Item {
   }
 
   onAppLibraryChanged: rebuildTimer.restart()
+  onConfigChanged: rebuildTimer.restart()
+  onLegacyQuicklinksChanged: rebuildTimer.restart()
+  onLegacySnippetsChanged: rebuildTimer.restart()
 
   Connections {
     target: backend.appLibrary
@@ -886,7 +1004,7 @@ Item {
 
   ClipboardWatcher {
     directory: backend.directoriesReady && clipboardStore.loaded ? backend.paths.clipboard : ""
-    enabled: backend.config.clipboardHistory
+    enabled: backend.configLoaded && backend.config.clipboardHistory && !backend.config.legacyForkCommands
     onCaptured: function(observation) { backend.recordClipboard(observation) }
     onMessage: function(level, text) { backend.log(level, "clipboard", text, null) }
   }
@@ -993,7 +1111,7 @@ Item {
   CalculatorData {
     id: calculatorData
     cacheDir: backend.directoriesReady ? backend.paths.cache : ""
-    ratesEnabled: backend.config.currencyRates
+    ratesEnabled: backend.configLoaded && backend.config.currencyRates
     onMessage: function(level, text, metadata) { backend.log(level, "calculator", text, metadata) }
   }
 
@@ -1003,6 +1121,24 @@ Item {
   Connections { target: frecencyStore; function onChanged() { backend.storeRevision++ } }
   Connections { target: calculatorStore; function onChanged() { backend.storeRevision++ } }
   Connections { target: emojiStore; function onChanged() { backend.storeRevision++ } }
+
+  FileView {
+    path: backend.legacyDb ? backend.legacyDb + "/quicklinks.json" : ""
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: backend.legacyQuicklinks = ForkCommands.library(text(), "quicklink")
+    onLoadFailed: backend.legacyQuicklinks = []
+  }
+
+  FileView {
+    path: backend.legacyDb ? backend.legacyDb + "/snippets.json" : ""
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: backend.legacySnippets = ForkCommands.library(text(), "snippet")
+    onLoadFailed: backend.legacySnippets = []
+  }
 
   FileView {
     path: backend.directoriesReady ? backend.paths.configFile : ""
@@ -1016,7 +1152,11 @@ Item {
         backend.config = Schema.withConfigDefaults(null)
         backend.log("warning", "config", "ignoring unreadable " + path + ": " + e)
       }
+      backend.configLoaded = true
     }
-    onLoadFailed: backend.config = Schema.withConfigDefaults(null)
+    onLoadFailed: {
+      backend.config = Schema.withConfigDefaults(null)
+      backend.configLoaded = true
+    }
   }
 }
